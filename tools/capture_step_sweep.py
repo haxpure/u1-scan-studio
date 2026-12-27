@@ -69,6 +69,9 @@ def main():
     zsafe = arg(a, "--zmin-safe", 50.0); settle = arg(a, "--settle", 0.85); still = arg(a, "--still", 1.6)
     u1io.require_idle(); th = u1io.toolhead()
     if th["homed_axes"] != "xyz": sys.exit("not homed")
+    u1io.require_z_limit()
+    if not all(np.isfinite(v) for v in (z0, z1, st)) or st <= 0 or max(z0, z1) > u1io.Z_MAX:
+        sys.exit("Z safety: invalid sweep range or confirmed limit exceeded")
     if min(z0, z1) < zsafe: sys.exit(f"refusing: sweep goes below safe Z {zsafe}")
     if th["position"][2] < zsafe: sys.exit(f"refusing: current Z {th['position'][2]:.1f} below safe Z {zsafe}")
     fd = os.path.join(out, "frames"); os.makedirs(fd, exist_ok=True)
@@ -77,6 +80,7 @@ def main():
     # step alternates 1 and 2 mm. 1.5 mm vs 1 mm: ~2/3 of the time; 2 mm steps lost too many tracks (9295 -> 3708 points)
     sg = 1 if z1 > z0 else -1; m = int(abs(z1 - z0) / st + 1e-9)
     zl = list(dict.fromkeys([float(round(z0 + sg * i * st)) for i in range(m + 1)] + [float(round(z1))])); n = len(zl)
+    if max(zl) > u1io.Z_MAX or min(zl) < zsafe: sys.exit("Z safety: rounded sweep exceeds the safe range")
     idx = []; t0 = time.time(); extra = 0; brk = []
     mults = [float(x) for x in arg(a, "--brackets", "").split(",") if x]
     if mults and not u1io.has_control(): mults = []   # brackets need a way to set the exposure (u1io.control_via)
@@ -90,7 +94,7 @@ def main():
     roi = lambda im: cv2.cvtColor(cv2.resize(im, None, fx=0.25, fy=0.25), cv2.COLOR_BGR2GRAY)[150:270, 40:220].astype(np.float32)
     for i in range(n):
         # the stock picture trails ~1.3 s; asked at every height: the camera path can switch mid-sweep (u1io.snapshot)
-        z = zl[i]; u1io.gcode(f"G0 Z{z:.3f} F900"); u1io.gcode("M400"); time.sleep(max(settle, 1.4) if u1io.camera_mode() == "stock" else settle)
+        z = zl[i]; u1io.check_sweep_stop(out); print(f"Moving to Z {z:g} ({i+1}/{n})", flush=True); u1io.gcode(f"G90\nG0 Z{z:.3f} F900\nM400"); u1io.verify_z(z); time.sleep(max(settle, 1.4) if u1io.camera_mode() == "stock" else settle)
         d, im = snap()
         for _ in range(8):  # until two snapshots in a row agree (the bed image has settled)
             d2, im2 = snap(); diff = float(np.abs(roi(im2) - roi(im)).mean()); d, im = d2, im2

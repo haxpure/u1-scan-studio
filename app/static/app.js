@@ -1349,7 +1349,7 @@ function renderPrinter() {
   const man = !$("#kManual").classList.contains("hidden"), c = $("#kConnect");
   c.disabled = prnBusy || !bareHost($("#kHost").value); c.textContent = prnBusy && prnTrying === bareHost($("#kHost").value) ? "Checking…" : "Connect";
   $("#kManBtn").classList.toggle("hidden", man);
-  renderCameraConnection();
+  renderCameraConnection(); renderZLimit();
   // search by itself the first time Setup shows this step
   if (!prnAuto && view === "setup" && !$("#kPrnPane").classList.contains("hidden")) { prnAuto = true; prnSearch(); }
 }
@@ -1438,6 +1438,33 @@ $("#kCameraSave").onclick = async () => {
     toast("Camera settings saved; testing endpoint");
   } catch (e) { toast("Camera settings: " + e.message, 7000); }
   finally { cameraSaving = false; renderPrinter(); kitTick(); }
+};
+
+// A safety limit is confirmed explicitly, and is stored by printer address.
+let zDraft = false, zSaving = false, zHost = null;
+function renderZLimit() {
+  const p = PRN || {}, input = $("#kZLimit"), confirm = $("#kZConfirm"), result = $("#kZLimitResult");
+  if (zHost !== p.host) { zHost = p.host; zDraft = false; confirm.checked = false; }
+  if (!zDraft && !zSaving) input.value = p.z_limit ?? "";
+  const busy = zSaving || prnBusy || !p.configured || JOBS.some(j => j.running && j.printer) ||
+    ["printing", "paused"].includes(STATUS?.print_state);
+  input.disabled = confirm.disabled = busy;
+  $("#kZLimitSave").disabled = busy || !confirm.checked || !input.value || !input.checkValidity();
+  $("#kZLimitSummary").textContent = p.z_limit == null ? "· required" : `· ${p.z_effective_max} mm`;
+  result.textContent = zSaving ? "Saving…" : zDraft ? "Unsaved change." :
+    p.z_limit == null ? "Automatic movement disabled until a safe limit is confirmed." :
+    `Confirmed maximum: ${p.z_effective_max} mm. No firmware settings changed.`;
+}
+$("#kZLimit").oninput = () => { zDraft = true; $("#kZConfirm").checked = false; renderZLimit(); };
+$("#kZConfirm").onchange = () => { zDraft = true; renderZLimit(); };
+$("#kZLimitSave").onclick = async () => {
+  zSaving = true; renderZLimit();
+  try {
+    PRN = await post("/api/printer/z-limit", { z_limit: Number($("#kZLimit").value), confirmed: $("#kZConfirm").checked });
+    zDraft = false; $("#kZConfirm").checked = false;
+    toast("Z travel limit saved");
+  } catch (e) { toast("Z travel limit: " + e.message, 7000); }
+  finally { zSaving = false; renderZLimit(); kitTick(); }
 };
 
 // ------------------------------------------------------------------ Turntable setup (2026-11-20): bundled print files,

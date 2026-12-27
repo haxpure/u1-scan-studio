@@ -40,6 +40,9 @@ def main():
     fz = 60.0 * min(30.0, max(1.0, arg(a, "--zspeed", 30.0))); gap = arg(a, "--brackets-gap", GAP)
     u1io.require_idle(); th = u1io.toolhead()
     if th["homed_axes"] != "xyz": sys.exit("not homed")
+    u1io.require_z_limit()
+    if not all(np.isfinite(v) for v in (z0, z1, st)) or st <= 0 or max(z0, z1) > u1io.Z_MAX:
+        sys.exit("Z safety: invalid sweep range or confirmed limit exceeded")
     if min(z0, z1) < zsafe: sys.exit(f"refusing: sweep goes below safe Z {zsafe}")
     if th["position"][2] < zsafe: sys.exit(f"refusing: current Z {th['position'][2]:.1f} below safe Z {zsafe}")
     fd = os.path.join(out, "frames"); os.makedirs(fd, exist_ok=True)
@@ -47,6 +50,7 @@ def main():
     if "--no-park-move" not in a: u1io.gcode(f"G90\nG0 X{park[0]} Y{park[1]} F6000"); u1io.gcode("M400")
     sg = 1 if z1 > z0 else -1; m = int(abs(z1 - z0) / st + 1e-9)   # whole-mm heights, as capture_step_sweep.py
     zl = list(dict.fromkeys([float(round(z0 + sg * i * st)) for i in range(m + 1)] + [float(round(z1))])); n = len(zl)
+    if max(zl) > u1io.Z_MAX or min(zl) < zsafe: sys.exit("Z safety: rounded sweep exceeds the safe range")
     t_all = time.time()
     rec = printer_rec.PrinterRec("lstep_" + os.path.basename(os.path.normpath(out)), max_s=900).start()
     fctx = cc = None; shots = []   # (z, t_m400, [(m, t_sent, t_answered, g0, gm)])
@@ -54,7 +58,7 @@ def main():
         fctx = u1io.exposure_override({k: int(v) for k, v in u1io.CameraControl().get(CONTROLS).items()}); cc = fctx.__enter__()
     try:
         for i, z in enumerate(zl):
-            u1io.gcode(f"G0 Z{z:.3f} F{fz:.0f}\nM400"); te = u1io.now(); fl = []
+            u1io.check_sweep_stop(out); print(f"Moving to Z {z:g}", flush=True); u1io.gcode(f"G90\nG0 Z{z:.3f} F{fz:.0f}\nM400"); u1io.verify_z(z); te = u1io.now(); fl = []
             if mults:
                 while u1io.now() < te + settle + 0.05: time.sleep(0.003)   # the normal frame comes first
                 cur = cc.get(CONTROLS)   # only now: for ~0.4 s after a bracket the auto gain is up to twice too high

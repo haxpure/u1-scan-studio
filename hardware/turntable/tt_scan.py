@@ -281,7 +281,6 @@ def ensure_scan_head():
         raise SystemExit(f"head {want + 1} nozzle {e['temperature']:.0f} C (target {e['target']:.0f}): it pushes the PLA disc, wait until it is below {COLD_C:.0f} C")
     print(f"head {want + 1} picked, nozzle {e['temperature']:.0f} C", flush=True)
 
-LOCAL_OFF = [False]   # the printer-side recording failed once in this run: snapshot sweeps from then on
 def main():
     root = os.path.abspath(sys.argv[1]); ref = "--reference" in sys.argv
     # 2026-11-30: the camera this scan / library is captured with stays with it (u1paths.cam_file): processing and a
@@ -302,8 +301,20 @@ def main():
     if "z" in P0: Z_TOP, Z_END, Z_STEP = P0["z"]   # resume/reference: same heights
     else: Z_TOP, Z_END, Z_STEP = opt("--z-top", 0.0) or None, opt("--z-end", Z_END), opt("--z-step", CAP["z_step"])
     if "brackets" in P0 and not (ref or lib): br = P0["brackets"]   # resume: same capture
+    u1io.require_z_limit()
+    if lib and Z_TOP is None: Z_TOP = 55 + 10 * int((u1io.Z_MAX - 55) // 10)
+    if Z_TOP is not None and (not np.isfinite(Z_TOP) or Z_TOP > u1io.Z_MAX):
+        raise SystemExit(f"Scan Z top {Z_TOP} exceeds confirmed limit {u1io.Z_MAX}")
+    if not np.isfinite(Z_END) or Z_END > u1io.Z_MAX:
+        raise SystemExit(f"Scan Z end {Z_END} exceeds confirmed limit {u1io.Z_MAX}")
+    if lib and os.path.exists(os.path.join(root, "library.json")):
+        old_z = json.load(open(os.path.join(root, "library.json"))).get("z")
+        if old_z != [Z_TOP, Z_END, Z_STEP]:
+            raise SystemExit("Background height grid changed; start a fresh library")
     u1io.require_idle()
     if u1io.toolhead()["homed_axes"] != "xyz": raise SystemExit("not homed")
+    # Preflight the deepest planned parking move before the turntable is touched.
+    u1io.check_z(f"G90\nG0 Z{u1io.Z_MAX:g}")
     ensure_scan_head()
     g("SET_IDLE_TIMEOUT TIMEOUT=3600"); g("SET_LED LED=cavity_led WHITE=1")
     # object height (2026-11-18, user: "it shouldnt be a user input"): measured by the camera (measure_height.py)
@@ -393,25 +404,27 @@ def main():
         check_stop("before a sweep")
         g(f"G0 Z{zt:.1f} F{ZF}\nM400"); t1 = time.time()
         def sweep(local):
-            return subprocess.run([sys.executable, os.path.join(TOOLS, "capture_local_step.py" if local else "capture_step_sweep.py"), d, str(Z_TOP), str(Z_END), "--step", str(Z_STEP),
+            cmd = ([sys.executable, os.path.join(TOOLS, "capture_local_step.py" if local else "capture_step_sweep.py"), d, str(Z_TOP), str(Z_END), "--step", str(Z_STEP),
                                    "--park", str(PARK[0]), str(PARK[1]), "--zmin-safe", str((Z_END if DRIVE == "front" else zt) - 1)]
-                                  + ([] if (ref or not br) else ["--brackets", br]), capture_output=True, text=True)
-        # 2026-12-26 (user: fall back to stock if fast stops working, go to fast when available): the printer-side recording
-        # needs the fast camera; when it fails (or the camera is on the stock path now) the sweep is taken with snapshots,
-        # which switch between fast and stock by themselves (u1io.snapshot)
-        local = ("--local-rec" in sys.argv and not LOCAL_OFF[0] and u1io.camera_mode() == "extended"
+                                  + ([] if (ref or not br) else ["--brackets", br]))
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1) as proc:
+                from collections import deque
+                tail = deque(maxlen=50)
+                for line in proc.stdout:
+                    print(line.rstrip(), flush=True); tail.append(line)
+                return subprocess.CompletedProcess(cmd, proc.wait(), "".join(tail), "")
+        # Select the capture method before moving; snapshot mode handles camera selection
+        # internally. A failed movement is not retried with a different capture method.
+        local = ("--local-rec" in sys.argv and u1io.camera_mode() == "extended"
                  and u1io.CAMERA_PREFS["snapshot_path"] == u1io.u1paths.CAMERA_DEFAULTS["snapshot_path"])
         r = sweep(local)
-        if r.returncode != 0 and local:
-            print(r.stdout[-1500:], r.stderr[-1500:]); print("  printer-side recording failed: this and the next sweeps with snapshots", flush=True)
-            LOCAL_OFF[0] = True; import shutil; shutil.rmtree(os.path.join(d, "frames"), ignore_errors=True)   # the failed sweep's frames
-            g(f"G0 Z{zt:.1f} F{ZF}\nM400"); r = sweep(False)
+        check_stop("during a sweep")
+        # A failed sweep may already have moved the bed. Never repeat motion
+        # automatically after a camera, connection or motion-safety failure.
         if r.returncode != 0:   # 2026-12-27 (issue #4: only "Sweep failed" was shown): its last error line goes with it
             print(r.stdout[-2000:], r.stderr[-2000:])
             why = next((l.strip() for t in (r.stderr, r.stdout) for l in reversed(t.splitlines()) if l.strip() and not l.lstrip().startswith("{")), "")
             raise SystemExit("sweep failed" + (f": {why[:200]}" if why else f" (exit {r.returncode})"))
-        for ln in r.stdout.splitlines():
-            if "bracket" in ln and not ln.startswith("{"): print(ln, flush=True)   # missing exposures were silent
         json.dump(log, open(lf, "w"), indent=1); t_sw = time.time() - t1; t2 = time.time()
         p = station_pose(d)
         if CHECK: EVID.append((_evs(d, p), p, PARK))

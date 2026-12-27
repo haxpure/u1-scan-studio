@@ -228,6 +228,18 @@
               <button id="kCameraSave" class="primary">Save &amp; test camera</button>
             </div>
           </details>
+          <details id="kZLimitPanel" class="camera-connection" open>
+            <summary>Z travel limit <span id="kZLimitSummary" class="dim small"></span></summary>
+            <div class="form">
+              <label>Maximum scan Z (mm)
+                <input id="kZLimit" type="number" min="125" max="255" step="1" placeholder="Not confirmed">
+              </label>
+              <p class="hint">Larger Z lowers the bed. Set only a previously verified safe coordinate, with the turntable installed and the printer correctly homed. Leave clearance from the lower mechanical stop. Firmware position_max is not proof of safe travel. This setting does not move the printer.</p>
+              <label class="check"><input type="checkbox" id="kZConfirm"> I have verified this limit and clearance on this printer.</label>
+              <p id="kZLimitResult" class="hint" role="status" aria-live="polite"></p>
+              <button id="kZLimitSave" class="primary">Save Z limit</button>
+            </div>
+          </details>
         </div>
 
         <div class="card kcard" id="kFilCard">

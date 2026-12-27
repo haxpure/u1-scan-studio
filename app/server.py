@@ -213,8 +213,8 @@ def camera_recheck():
 PENDING_UNTIL = [time.time() + 15]   # set_host / the app's start: "connecting" until the first answer, at most 15 s
 u1io.AUTO_LIGHT = True   # every camera picture the app takes: the chamber light on first (u1io.light_on)
 def set_host(h):
-    u1io._light[0] = 0.0; u1io.HOST = h; os.environ["U1_HOST"] = h; u1io.reset_camera()
-    reset_camera_status(); STATUS.clear(); STATUS.update(ok=False, err="connecting", pending=True, t=time.time())
+    u1io._light[0] = 0.0; u1io.HOST = h; os.environ["U1_HOST"] = h; u1io.configure_z_limit(); u1io.reset_camera()
+    HOMED_TT[0] = 0.0; reset_camera_status(); STATUS.clear(); STATUS.update(ok=False, err="connecting", pending=True, t=time.time())
     PENDING_UNTIL[0] = time.time() + 15
 
 def _get_json(url, timeout=3):
@@ -403,8 +403,26 @@ def printer_get():
     h = u1io.HOST
     return dict(host=h, configured=bool(h), camera=CAMERA.get("mode"), camera_checked=CAMERA.get("t", 0) > 0, local_rec=CAMERA.get("local_rec"),
                 camera_control=CAMERA.get("control"), status_ok=bool(STATUS.get("ok")), data_dir=u1paths.DATA,
+                z_limit=u1io.Z_LIMIT, z_effective_max=u1io.Z_MAX if u1io.Z_LIMIT is not None else None,
                 camera_preferences=dict(u1io.CAMERA_PREFS), camera_ready=CAMERA.get("ready"), camera_busy=CAMERA.get("busy"),
                 camera_width=CAMERA.get("width"), camera_height=CAMERA.get("height"), camera_error=CAMERA.get("error"))
+
+@app.post("/api/printer/z-limit")
+def printer_z_limit_set(b: dict = Body(default={})):
+    with CAMERA_LOCK:
+        if printer_camera_busy(): raise HTTPException(409, "Stop printer jobs before changing the Z limit")
+        if not u1io.HOST: raise HTTPException(400, "Connect the printer first")
+        if b.get("confirmed") is not True:
+            raise HTTPException(400, "Confirm a physically verified safe Z limit with the turntable installed")
+        try:
+            u1paths.save_z_limit(u1io.HOST, b.get("z_limit"))
+            u1io.configure_z_limit()
+        except ValueError as e: raise HTTPException(400, str(e)) from e
+    return printer_get()
+
+def require_scan_z_limit():
+    try: return u1io.require_z_limit()
+    except u1io.MotionSafetyError as e: raise HTTPException(409, str(e)) from e
 
 @app.post("/api/printer/camera")
 def printer_camera_set(b: dict = Body(default={})):
@@ -1029,8 +1047,8 @@ class Job:
                     last=s.lines[-1] if s.lines else "", error=s.error() if s.rc not in (None, 0) else None, cmd=" ".join(os.path.basename(c) if i < 2 else c for i, c in enumerate(s.cmd)))
     def stop(s):
         s.stop_requested = True
-        if s.printer:   # between strokes only: tt_scan.py checks <root>/STOP before each stroke and each sweep
-            open(os.path.join(s.root, "STOP"), "w").write("app"); return "stop requested: the scan stops before its next stroke or sweep"
+        if s.printer:   # STOP is checked between strokes and individual sweep moves
+            open(os.path.join(s.root, "STOP"), "w").write("app"); return "stop requested: the scan stops before its next stroke or sweep Z move"
         if os.name == "nt": subprocess.run(["taskkill", "/PID", str(s.p.pid), "/T", "/F"], capture_output=True)
         else:   # its own process group (start_new_session): the job and the processes it started
             import signal
@@ -1186,19 +1204,28 @@ def background():
 
 @app.post("/api/background")
 def background_record(b: dict = Body(default={})):
+    limit = require_scan_z_limit()
     st = STATUS
     if any(j.running() and j.printer for j in JOBS.values()): raise HTTPException(409, "a scan is running")
     if st.get("print_state") in ("printing", "paused"): raise HTTPException(409, "the printer is printing")
     if MOTION.get("running"): raise HTTPException(409, "the printer is moving")
-    if st.get("homed") != "xyz": raise HTTPException(409, "not homed: home first, with the disc empty")
+    if st.get("homed") != "xyz" or not HOMED_TT[0]: raise HTTPException(409, "not homed on the turntable: home first, with the disc empty")
     hot = [c for c in head_checks(st) if c["key"] == "cold" and not c["ok"]]
     if hot: raise HTTPException(409, hot[0]["label"] + ": the nozzle pushes the PLA disc, wait until it is cold")
     s = lib_state(OWN_LIB)
+    z_top = 55 + 10 * int((limit - 55) // 10)
+    # A partial library belongs to one height grid. Do not mix it with a new limit.
+    lp = os.path.join(OWN_LIB, "library.json")
+    if s and not s["complete"]:
+        with open(lp) as f: previous_z = json.load(f).get("z")
+        if previous_z != [z_top, 55, 10]:
+            os.rename(OWN_LIB, OWN_LIB + time.strftime("_prev_%Y%m%d_%H%M%S") + f"_{time.time_ns()}")
+            s = None
     if s and s["complete"]:
         if not b.get("again"): raise HTTPException(409, "already recorded")
         os.rename(OWN_LIB, OWN_LIB + time.strftime("_prev_%Y%m%d_%H%M%S"))
     os.makedirs(OWN_LIB, exist_ok=True)
-    cmd = [PY, "-u", os.path.join(TT, "tt_scan.py"), OWN_LIB, "--library", "--drive", "front", "--z-top", f"{u1io.Z_MAX:g}", "--z-end", "55", "--z-step", "10"]   # 12 angles x 21 heights (tt_scan.py LIB_PARITY)
+    cmd = [PY, "-u", os.path.join(TT, "tt_scan.py"), OWN_LIB, "--library", "--drive", "front", "--z-top", f"{z_top:g}", "--z-end", "55", "--z-step", "10"]   # 12 angles x 21 heights (tt_scan.py LIB_PARITY)
     return start_job("library", cmd, OWN_LIB, True, {"U1_CAMERA": u1paths.cam_file()}, {})
 
 # ------------------------------------------------------------------ camera calibration (2026-11-30, GitHub issue #1: on
@@ -1222,6 +1249,7 @@ def camera_state():
 
 @app.post("/api/camera")
 def camera_calibrate():
+    require_scan_z_limit()
     st = STATUS
     if any(j.running() and j.printer for j in JOBS.values()): raise HTTPException(409, "a scan is running")
     if st.get("print_state") in ("printing", "paused"): raise HTTPException(409, "the printer is printing")
@@ -1239,6 +1267,7 @@ def ready():
     lib_full = os.path.exists(os.path.join(BUNDLED_LIB, "library.json"))
     on = bool(st.get("ok")); kl = st.get("klipper"); ps = st.get("print_state")
     checks = [
+        dict(key="z_limit", ok=u1io.Z_LIMIT is not None, label="Z travel limit confirmed" if u1io.Z_LIMIT is not None else "Z travel limit not confirmed", tip="Setup > Printer > Z travel limit"),
         dict(key="printer", ok=on and kl == "ready", label="Printer connected" if on and kl == "ready" else ("Printer offline" if not on else f"Klipper {kl}"),
              tip="Switch the printer on and check it is on the same network." if not on else "Restart Klipper from the printer screen."),
         dict(key="idle", ok=on and ps not in ("printing", "paused"), label={"printing": "Printer printing", "paused": "Print paused"}.get(ps, "Printer idle") if on else "Print state unknown",
@@ -1282,11 +1311,10 @@ LOAD_XY = VIEW_XY
 # The full G28 (the U1's homing_xyz_override module; G28 Z alone is untested there). HOMED_TT is defined next to STATUS.
 MOTION = {}
 def _gcode(script, timeout=400):
-    for z in re.findall(r"\bZ(-?[0-9.]+)", script):
-        if float(z) > u1io.Z_MAX: raise HTTPException(400, f"refusing Z {z}: above Z_MAX")
-    urllib.request.urlopen(urllib.request.Request(u1io.HOST + "/printer/gcode/script?script=" + urllib.parse.quote(script), data=b""), timeout=timeout).read()
+    u1io.gcode(script, timeout=timeout)
 
 def _motion(home, view, load=False, tt=True, ignore_disc=False):
+    require_scan_z_limit()
     st = STATUS
     if MOTION.get("running"): return dict(msg=MOTION.get("phase"))
     if not st.get("ok") or st.get("klipper") != "ready": raise HTTPException(409, "printer not ready")
@@ -1310,6 +1338,8 @@ def _motion(home, view, load=False, tt=True, ignore_disc=False):
                     time.sleep(0.2)
                 # tt=False: homed on whatever was on the bed (Setup: the PEI sheet or the turntable, unknown): not counted
                 # as homed with the turntable, so a scan homes again (Z 0 on the sheet is ~10 mm below the disc top)
+                if u1io.toolhead()["homed_axes"] != "xyz":
+                    raise RuntimeError("Homing did not complete; refusing further motion")
                 HOMED_TT[0] = time.time() if tt else 0.0
             if view:
                 MOTION["phase"] = "view"
@@ -1677,9 +1707,10 @@ async def job_start(req: Request):
         if j.running() and (j.printer and printer): raise HTTPException(409, f"printer job {j.id} is running")
         if j.running() and (not j.printer and not printer): raise HTTPException(409, f"processing job {j.id} is running (one GPU job at a time)")
     if printer:
+        require_scan_z_limit()
         if STATUS.get("print_state") in ("printing", "paused"): raise HTTPException(409, "the printer is printing")
         if kind in ("scan", "reference", "library"):
-            if STATUS.get("homed") != "xyz": raise HTTPException(409, "not homed: Start homes first, with the disc empty")
+            if STATUS.get("homed") != "xyz" or not HOMED_TT[0]: raise HTTPException(409, "not homed on the turntable: home first, with the disc empty")
             hot = [c for c in head_checks(STATUS) if c["key"] == "cold" and not c["ok"]]
             if hot: raise HTTPException(409, hot[0]["label"] + ": the nozzle pushes the PLA disc, wait until it is cold")   # never overridable
         cmd = [PY, "-u", os.path.join(TT, "tt_scan.py"), root]
@@ -1713,6 +1744,7 @@ async def job_start(req: Request):
 
 def start_job(kind, cmd, root, printer, env, o):
     with CAMERA_LOCK:
+        if printer: require_scan_z_limit()
         if printer and u1io.CAMERA_PREFS["preference"] != "auto" and CAMERA.get("ready") is not True:
             raise HTTPException(409, "Manual camera not ready: " + (CAMERA.get("error") or "wait for the camera test in Setup > Printer"))
         JOB_N[0] += 1; jid = f"j{JOB_N[0]}"; j = Job(jid, kind, cmd, root, printer, env)

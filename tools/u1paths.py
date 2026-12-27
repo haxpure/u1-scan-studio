@@ -10,7 +10,7 @@
 Settings (settings.json in DATA): printer_host, camera_preference, camera_snapshot_path, camera_webrtc_path.
 The environment wins over settings.json, so subprocesses started by the app get the same camera preferences.
 U1_CAMERA_MODE is the detected runtime mode, not the user's persistent preference."""
-import os, json
+import os, json, math
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -60,18 +60,48 @@ def ensure():
     for d in (DATA, SCANS, LOGS, REFS_USER): os.makedirs(d, exist_ok=True)
 
 def settings():
-    try: return json.load(open(SETTINGS, encoding="utf-8"))
+    try:
+        with open(SETTINGS, encoding="utf-8") as f: return json.load(f)
     except Exception: return {}
 
 def save_settings(**kw):
     s = settings(); s.update(kw); os.makedirs(DATA, exist_ok=True)
-    tmp = SETTINGS + ".tmp"; json.dump(s, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SETTINGS); return s
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(s, f, indent=1)
+    os.replace(tmp, SETTINGS); return s
 
 def printer_host():
     """http://<printer>, from the environment or settings.json; '' when not set up yet"""
     h = (os.environ.get("U1_HOST") or settings().get("printer_host") or "").strip().rstrip("/")
     if h and not h.startswith(("http://", "https://")): h = "http://" + h
     return h
+
+# A confirmed scan-coordinate limit is local to the configured printer.
+# Never infer it from position_max: a turntable changes the physical travel.
+def validate_z_limit(value):
+    if isinstance(value, bool):
+        raise ValueError("Enter a whole-mm Z limit between 125 and 255")
+    try:
+        z = float(value)
+    except (ValueError, TypeError):
+        raise ValueError("Enter a whole-mm Z limit between 125 and 255") from None
+    if not math.isfinite(z) or not z.is_integer() or not 125 <= z <= 255:
+        raise ValueError("Enter a whole-mm Z limit between 125 and 255")
+    return int(z)
+
+def z_limit(host=None):
+    host = printer_host() if host is None else host
+    try:
+        return validate_z_limit(settings().get("scan_z_limits", {}).get(host))
+    except (ValueError, AttributeError):
+        return None
+
+def save_z_limit(host, value):
+    z = validate_z_limit(value)
+    limits = settings().get("scan_z_limits", {})
+    if not isinstance(limits, dict): limits = {}
+    save_settings(scan_z_limits={**limits, host: z})
+    return z
 
 CAMERA_DEFAULTS = dict(preference="auto", snapshot_path="/webcam/snapshot.jpg", webrtc_path="/webcam/webrtc")
 CAMERA_ENV = dict(preference="U1_CAMERA_PREFERENCE", snapshot_path="U1_SNAPSHOT_PATH", webrtc_path="U1_WEBRTC_PATH")

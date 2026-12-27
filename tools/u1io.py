@@ -24,20 +24,110 @@ STREAM_FPS = float(os.environ.get("U1_STREAM_FPS", "4"))  # 4 fps: median delay 
 # sweeps take Z from the images (delay irrelevant) and use 8 fps: twice the frames, 0.27 mm apart at 2 mm/s
 now = time.perf_counter
 
-# Bed bottom (2026-11-18): Z homes by stalling at the BOTTOM (position_endstop 275), but Z0 is the probed disc top,
-# ~13 mm above the old bed surface, so the real bottom is at Z ~262 in these coordinates (a sweep to Z 270 hit the hard
-# stop, skipped ~7.9 mm of steps and left the bed 7.9 mm higher than believed). Every absolute Z above Z_MAX is refused.
-Z_MAX = float(os.environ.get("U1_Z_MAX", "255"))
-_ZRE = None
-def check_z(s):
-    global _ZRE
-    import re
-    if _ZRE is None: _ZRE = re.compile(r"^\s*G[01]\b[^;]*?\bZ\s*(-?[0-9.]+)", re.I)
-    if re.search(r"\bG91\b", s, re.I): return   # relative moves: not checked here (touch_step/gcode_layers only)
-    for line in s.splitlines():
-        m = _ZRE.match(line)
-        if m and float(m.group(1)) > Z_MAX:
-            raise SystemExit(f"refusing Z {float(m.group(1)):g}: above Z_MAX {Z_MAX:g} (the bed bottoms out at ~262 with the turntable)")
+# The old 255 mm limit came from one printer and is not a verified physical
+# endpoint on another U1. No automatic Z movement until the user confirms a
+# safe maximum with the installed turntable. The environment can only lower it.
+import math, re
+Z_LIMIT = None
+Z_MAX = 195  # display/planning placeholder only, never permission to move
+Z_MARGIN = 10.0  # additional reserve below the reported firmware travel limit
+
+class MotionSafetyError(RuntimeError):
+    pass
+
+def configure_z_limit():
+    global Z_LIMIT, Z_MAX
+    Z_LIMIT = u1paths.z_limit(HOST)
+    cap = os.environ.get("U1_Z_MAX")
+    Z_MAX = Z_LIMIT or 195
+    if cap and Z_LIMIT is not None:
+        try:
+            Z_MAX = min(Z_LIMIT, u1paths.validate_z_limit(cap))
+        except ValueError:
+            Z_LIMIT, Z_MAX = None, 195
+            print("Invalid U1_Z_MAX environment cap; remove or correct it before moving", flush=True)
+
+configure_z_limit()
+
+def require_z_limit():
+    if Z_LIMIT is None:
+        raise MotionSafetyError("Set and confirm the safe Z limit in Setup > Printer > Z travel limit before moving")
+    return Z_MAX
+
+def check_z(script):
+    """Check all explicit linear Z moves, including relative ones, against
+    live G-code coordinates and the firmware's advertised machine travel.
+    This checks commanded positions, not physical step loss or hard stops.
+    """
+    lines = [line.split(";", 1)[0].strip().upper() for line in script.splitlines()]
+    moves = [line for line in lines if re.match(r"^G0?([01])(?=\s|[XYZEF]|$)", line)]
+    if not any(re.search(r"Z", line) for line in moves):
+        return
+    limit = require_z_limit()
+    try:
+        st = query("toolhead=position,homed_axes,axis_minimum,axis_maximum&gcode_move=position,gcode_position,absolute_coordinates&bed_mesh=mesh_matrix&print_stats=state")["status"]
+        th, gm = st["toolhead"], st["gcode_move"]
+        if th["homed_axes"] != "xyz":
+            raise MotionSafetyError("Z safety: printer not homed")
+        if st["print_stats"]["state"] in ("printing", "paused"):
+            raise MotionSafetyError("Z safety: printer is printing or paused")
+        current = float(gm["gcode_position"][2])
+        nominal = float(gm["position"][2])
+        machine = float(th["position"][2])
+        lo, hi = float(th["axis_minimum"][2]), float(th["axis_maximum"][2])
+        absolute = gm["absolute_coordinates"]
+        if not isinstance(absolute, bool): raise ValueError("coordinate mode unknown")
+        mesh = [float(v) for row in st["bed_mesh"]["mesh_matrix"] for v in row]
+        if not all(math.isfinite(v) for v in [current, nominal, machine, lo, hi, *mesh]):
+            raise ValueError("non-finite printer coordinates")
+        # Use the conservative upper/lower mesh corrections and observed transform.
+        upper = nominal - current + max([0.0, machine - nominal, *mesh])
+        lower = nominal - current + min([0.0, machine - nominal, *mesh])
+    except MotionSafetyError:
+        raise
+    except Exception as e:
+        raise MotionSafetyError(f"Z safety: cannot verify live coordinates ({e})") from e
+    if current > limit or machine > hi:
+        raise MotionSafetyError("Z safety: current position exceeds the limit; recover manually before scanning")
+    explicit_mode = False
+    for line in lines:
+        if line == "G90": absolute = True; explicit_mode = True
+        elif line == "G91": absolute = False; explicit_mode = True
+        elif re.match(r"^(G92|G28|SET_GCODE_OFFSET|RESTORE_GCODE_STATE|BED_MESH_)", line):
+            raise MotionSafetyError("Z safety: coordinate-changing commands must be sent separately")
+        elif line in moves and "Z" in line:
+            m = re.search(r"Z\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|[XYEF]|$)", line)
+            if not m or line.count("Z") != 1:
+                raise MotionSafetyError(f"Z safety: cannot parse move {line}")
+            if not absolute and not explicit_mode:
+                raise MotionSafetyError("Z safety: unexpected relative mode; explicit G90/G91 required")
+            value = float(m.group(1))
+            target = value if absolute else current + value
+            if (not math.isfinite(target) or target > limit or target + upper > hi - Z_MARGIN
+                    or target + lower < lo):
+                raise MotionSafetyError(f"Z safety: refusing Z {target:g} (confirmed max {limit:g}, firmware max {hi:g}, offset/mesh up to {upper:+.2f}, reserve {Z_MARGIN:g} mm)")
+            print(f"Z safety: {current:g} -> {target:g} mm (limit {limit:g}, estimated machine Z <= {target + upper:.2f})", flush=True)
+            current = target
+
+def check_sweep_stop(out):
+    # The parent scan owns/removes the STOP marker. A reference station is
+    # nested one extra directory under root/ref.
+    root = os.path.dirname(os.path.abspath(out))
+    if os.path.basename(root) == "ref": root = os.path.dirname(root)
+    if os.path.exists(os.path.join(root, "STOP")):
+        raise MotionSafetyError("stopped on request before next Z move")
+
+def verify_z(target):
+    """After M400 verify the commanded coordinate (not an independent position sensor)."""
+    try:
+        st = query("toolhead=homed_axes&gcode_move=gcode_position,absolute_coordinates")["status"]
+        actual = float(st["gcode_move"]["gcode_position"][2])
+        if st["toolhead"]["homed_axes"] != "xyz" or not st["gcode_move"]["absolute_coordinates"] or not math.isfinite(actual) or abs(actual - target) > 0.5:
+            raise MotionSafetyError(f"Z safety: expected Z {target:g}, printer reports {actual:g}; stopping sweep")
+    except MotionSafetyError:
+        raise
+    except Exception as e:
+        raise MotionSafetyError(f"Z safety: cannot verify completed move ({e})") from e
 
 class _Conn(http.client.HTTPConnection):
     """poor Wi-Fi: tries again while the connection does not come up. Nothing has been sent by then, so a move can never

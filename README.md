@@ -308,3 +308,7 @@ GPL-3.0 (see [LICENSE](LICENSE)). The app uses pymeshlab and, on Linux, PyQt6, b
   Poly Haven (CC0).
 - The extended U1 firmware by [paxx12](https://github.com/paxx12) (optional): live video, faster scans, exposure
   brackets.
+
+### Z travel safety
+
+Before automatic movement, open **Setup > Printer > Z travel limit** and confirm an already verified safe maximum in the printer's scan G-code coordinates, with the turntable installed and correct homing. Do not use the firmware's advertised maximum or drive to a mechanical stop to find it. The program accepts whole millimetres from 125 to 255 and stores the limit per printer address. An existing `U1_Z_MAX` environment setting may further reduce it. Background recording uses the 10 mm grid at or below your limit; an incompatible partial library is archived. Lower limits reduce scan coverage/maximum object size. The app checks live commanded Z and firmware travel before each explicit Z move, and reports the requested height during sweeps. It cannot detect physical missed steps, mechanical obstructions or incorrect homing. Do not run motion with a suspected mechanical fault; inspect/recover the printer first. A failed sweep stops rather than automatically retrying movement.
