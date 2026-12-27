@@ -173,7 +173,7 @@ function watchRtc() {   // no video 10 s after live video was chosen -> snapshot
   // 2026-11-24 (user's Fedora report): the retries (every 2-3 s) restarted this timer, so it never fired: started once
   // and only cleared when the source changes (setSource)
   if (rtcWatch) return;
-  rtcWatch = setTimeout(() => { rtcWatch = null; if (source === "webrtc" && !gVideo.videoWidth) { toast("Live video did not start: using snapshots", 6000); $("#source").value = "snap"; setSource("snap"); } }, 10000);
+  rtcWatch = setTimeout(() => { rtcWatch = null; if (CAMMODE !== "webrtc" && source === "webrtc" && !gVideo.videoWidth) { toast("Live video did not start: using snapshots", 6000); $("#source").value = "snap"; setSource("snap"); } }, 10000);
 }
 setInterval(() => post("/api/clientlog", { source, rtc: pc ? pc.connectionState : null, ice: pc ? pc.iceConnectionState : null, vw: gVideo.videoWidth, vh: gVideo.videoHeight,
   t: gVideo.currentTime, frames: gVideo.getVideoPlaybackQuality ? gVideo.getVideoPlaybackQuality().totalVideoFrames : null, gen: rtcGen,
@@ -214,6 +214,14 @@ $("#source").onchange = (e) => { store.set("source", e.target.value); setSource(
 $("#source").value = QS.get("source") || store.get("source", "webrtc"); setSource($("#source").value);
 // 2026-11-23: the stock firmware has no live video: snapshots (~5 per second); no camera at all: say where to fix it
 function applyCamMode(restart = false) {
+  $("#source").disabled = CAMMODE === "webrtc";
+  if (CAMMODE === "webrtc") {
+    const opt = $('#source option[value="webrtc"]');
+    opt.disabled = opt.hidden = false;
+    $("#source").value = "webrtc";
+    if (restart || source !== "webrtc" || !pc) setSource("webrtc");
+    return;
+  }
   const opt = $('#source option[value="webrtc"]'), stock = CAMMODE === "stock";
   opt.disabled = stock || !H264; opt.hidden = stock || !H264;
   $('#source option[value="snap"]').textContent = stock ? "snapshots (stock firmware)" : H264 ? "JPEG snapshots (1 fps)" : "JPEG snapshots (2 per second)";
@@ -1390,6 +1398,7 @@ function renderCameraConnection() {
   const p = PRN || {}, c = p.camera_preferences || { preference: "auto", snapshot_path: "/webcam/snapshot.jpg", webrtc_path: "/webcam/webrtc" };
   if (!cameraDraft && !cameraSaving) { pref.value = c.preference; shot.value = c.snapshot_path; rtc.value = c.webrtc_path; }
   $("#kCameraPaths").classList.toggle("hidden", pref.value === "stock");
+  shot.closest("label").hidden = pref.value === "webrtc";
   const busy = cameraSaving || prnBusy || !p.configured || JOBS.some(j => j.running && j.printer) ||
     ["printing", "paused"].includes(STATUS?.print_state);
   [pref, shot, rtc, $("#kCameraSave")].forEach(el => { el.disabled = busy; });
@@ -1403,7 +1412,7 @@ function renderCameraConnection() {
   else if (p.camera_busy || !p.camera_checked) result.textContent = "Testing camera connection…";
   else if (p.camera_ready) {
     result.classList.add("ok");
-    result.textContent = `${mode}${size} · ${p.local_rec ? "printer-side recording available" : "network snapshots"}${p.camera_control ? " · exposure control" : ""}`;
+    result.textContent = `${mode}${size} · ${mode === "webrtc" ? "live video capture" : p.local_rec ? "printer-side recording available" : "network snapshots"}${p.camera_control ? " · exposure control" : ""}`;
   } else {
     result.classList.add("warn");
     result.textContent = `${mode}${size} · ${p.camera_error || "No camera image"}`;
@@ -1719,3 +1728,47 @@ Promise.all([api("/api/setup"), api("/api/printer")]).then(([s, p]) => { PRN = p
 if (!QS.get("view")) showView("scan");
 // deep links: ?view=scans&scan=<name>[&cmp=<dir>], ?view=jobs
 if (QS.get("view")) { showView(QS.get("view")); if (QS.get("scan")) openScan(QS.get("scan")); }
+
+
+// Read directly from the incoming track even when Setup hides the Scan video.
+// Discard one frame before sampling to avoid a queued pre-motion picture.
+async function nativeRtcFrame() {
+  const end = performance.now() + 7500;
+  let track;
+  while (performance.now() < end) {
+    track = gVideo.srcObject?.getVideoTracks()[0];
+    if (track && track.readyState === "live" && !track.muted) break;
+    await new Promise(resolve => setTimeout(resolve, 75));
+  }
+  if (!track || track.muted || track.readyState !== "live") throw Error("No live WebRTC video track");
+  const grab = new ImageCapture(track);
+  (await grab.grabFrame()).close();
+  const bitmap = await grab.grabFrame();
+  try {
+    if (track !== gVideo.srcObject?.getVideoTracks()[0]) throw Error("Video source changed");
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    return await new Promise((ok, fail) => canvas.toBlob(b => b ? ok(b) : fail(Error("JPEG encoding failed")), "image/jpeg", .98));
+  } finally { bitmap.close(); }
+}
+
+async function serveRtcFrames() {
+  for (;;) {
+    if (CAMMODE !== "webrtc") { await new Promise(r => setTimeout(r, 350)); continue; }
+    try {
+      const {id} = await (await fetch("/api/rtc/wait", {cache:"no-store"})).json();
+      if (!id) { await new Promise(r => setTimeout(r, 60)); continue; }
+      let body, timer;
+      try {
+        body = await Promise.race([nativeRtcFrame(), new Promise((_,fail) => {
+          timer = setTimeout(() => fail(Error("WebRTC capture timed out")), 8500);
+        })]);
+      } catch (e) { body = String(e.message || e); }
+      finally { clearTimeout(timer); }
+      await fetch("/api/rtc/frame/" + id, {method:"POST", body});
+    } catch { await new Promise(r => setTimeout(r, 500)); }
+  }
+}
+serveRtcFrames();

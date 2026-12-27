@@ -496,10 +496,33 @@ def light_on(force=False):
 
 _last = [0.0]   # when the extended firmware's camera was last read
 
+rtc_provider = None
+
+def rtc_snapshot(timeout):
+    # Workers inherit a private capability for the parent app's loopback broker.
+    if rtc_provider:
+        data = rtc_provider(timeout)
+    else:
+        port = int(os.environ["U1_RTC_PORT"])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout + 2)
+        try:
+            conn.request("GET", "/api/rtc/worker", headers={"X-Frame-Key": os.environ["U1_RTC_KEY"]})
+            response = conn.getresponse()
+            data = response.read()
+            if response.status != 200:
+                raise RuntimeError(data[:250].decode(errors="replace"))
+        finally:
+            conn.close()
+    w, h = jpeg_dimensions(data)
+    if (w, h) != (1920, 1080):
+        raise RuntimeError(f"WebRTC received {w} x {h}, requires 1920 x 1080")
+    return data
+
 def snapshot(timeout=10.0, new=False):
     """one complete, current camera JPEG (bytes) on either firmware. new=True (stock): a frame different from the last
     one returned (consecutive stock reads within ~0.2 s can be the same file: "two snapshots agree" checks need new)"""
     if AUTO_LIGHT: light_on()
+    if CAMERA_PREFS["preference"] == "webrtc": return rtc_snapshot(timeout)
     mode = camera_mode()
     # Do not silently downgrade a manual selection. An unavailable or low-resolution
     # fast endpoint must be fixed, not replaced with the stock monitor during scanning.

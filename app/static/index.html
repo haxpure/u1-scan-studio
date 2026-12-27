@@ -210,6 +210,7 @@
               <label>Camera mode
                 <select id="kCameraPreference">
                   <option value="auto">Auto (detect and fall back)</option>
+                  <option value="webrtc">WebRTC (native frames for all captures)</option>
                   <option value="extended">Extended (force fast camera)</option>
                   <option value="stock">Stock (force Snapmaker monitor)</option>
                 </select>
@@ -221,7 +222,7 @@
                 <label>WebRTC signalling path or URL (optional)
                   <input id="kWebrtcPath" class="mono" placeholder="/webcam/webrtc" autocomplete="off" spellcheck="false">
                 </label>
-                <p class="hint">Use the full-resolution JPEG endpoint, e.g. /webcam/?action=snapshot. Leave blank for the default. A full HTTP(S) URL also works. A custom snapshot path uses network snapshots for scans. For the original camera JPEGs in the preview, select JPEG snapshots under Scan → Overlay → Source.</p>
+                <p class="hint">WebRTC mode uses the live video for calibration, background and scans. Keep this window open. Other modes use the full-resolution JPEG endpoint, e.g. /webcam/?action=snapshot. Leave blank for the default. A full HTTP(S) URL also works. A custom snapshot path uses network snapshots for scans. For the original camera JPEGs in the preview, select JPEG snapshots under Scan → Overlay → Source.</p>
               </div>
               <p id="kCameraResult" class="hint" role="status" aria-live="polite"></p>
               <button id="kCameraSave" class="primary">Save &amp; test camera</button>

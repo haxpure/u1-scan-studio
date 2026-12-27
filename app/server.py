@@ -111,6 +111,59 @@ def reset_camera_status():
     CAMERA.update(mode=None if pref == "auto" else pref, t=0.0, local_rec=False, control=False, rt=0.0,
                   ready=None, width=None, height=None, error="")
 
+import asyncio, secrets, queue as rtc_queue
+_rtc_key = secrets.token_hex(24)
+_rtc_waiters = {}
+_rtc_lock = threading.Lock()
+os.environ["U1_RTC_KEY"] = _rtc_key
+
+def request_live_frame(timeout=10):
+    token = secrets.token_hex(16)
+    q = rtc_queue.Queue(1)
+    with _rtc_lock:
+        _rtc_waiters[token] = q
+    try:
+        try:
+            frame = q.get(timeout=timeout)
+        except rtc_queue.Empty:
+            raise RuntimeError("No fresh WebRTC frame. Keep Scan Studio open and check the stream.")
+        if isinstance(frame, str): raise RuntimeError(frame)
+        return frame
+    finally:
+        with _rtc_lock: _rtc_waiters.pop(token, None)
+
+u1io.rtc_provider = request_live_frame
+
+@app.get("/api/rtc/wait")
+async def rtc_wait(req: Request):
+    if u1io.CAMERA_PREFS["preference"] != "webrtc": return {}
+    os.environ["U1_RTC_PORT"] = str(req.scope["server"][1])
+    for _ in range(40):
+        with _rtc_lock:
+            if _rtc_waiters: return {"id": next(iter(_rtc_waiters))}
+        await asyncio.sleep(.025)
+    return {}
+
+@app.post("/api/rtc/frame/{token}")
+async def rtc_frame(token: str, req: Request):
+    with _rtc_lock:
+        if token not in _rtc_waiters: return {}
+    data = await req.body()
+    if not data.startswith(b"\xff\xd8") or len(data) > 8000000:
+        data = data[:200].decode(errors="replace") or "Invalid WebRTC frame"
+    with _rtc_lock:
+        q = _rtc_waiters.pop(token, None)
+        if q: q.put_nowait(data)
+    return {}
+
+@app.get("/api/rtc/worker")
+def rtc_worker(req: Request):
+    if (not secrets.compare_digest(req.headers.get("x-frame-key", ""), _rtc_key)
+            or u1io.CAMERA_PREFS["preference"] != "webrtc"):
+        raise HTTPException(403)
+    try: return Response(u1io.rtc_snapshot(10), media_type="image/jpeg")
+    except Exception as exc: raise HTTPException(503, str(exc))
+
 def camera_detect():
     if not CAMERA_LOCK.acquire(blocking=False): return
     try:
@@ -121,7 +174,10 @@ def camera_detect():
             m = u1io.detect_camera() if pref == "auto" else pref
             u1io.set_mode(m)
             result = dict(ok=False, width=None, height=None, error="No camera responded")
-            if m == "extended":
+            if m == "webrtc":
+                w, h = u1io.jpeg_dimensions(request_live_frame(15))
+                result = dict(ok=(w,h)==(1920,1080), width=w, height=h, error="" if (w,h)==(1920,1080) else f"WebRTC {w} × {h}, requires 1920 × 1080")
+            elif m == "extended":
                 # In auto mode detect_camera already validated this endpoint. Manual mode
                 # stays pinned even when the image test fails.
                 result = dict(ok=True, width=1920, height=1080, error="") if pref == "auto" else u1io.snapshot_probe()
@@ -354,7 +410,7 @@ def printer_get():
 def printer_camera_set(b: dict = Body(default={})):
     """Save and test a manual camera selection; never change settings during printer work."""
     pref = b.get("preference", "auto")
-    if pref not in ("auto", "extended", "stock"): raise HTTPException(400, "Camera mode: auto, extended or stock")
+    if pref not in ("auto", "extended", "stock", "webrtc"): raise HTTPException(400, "Camera mode: auto, extended, stock or webrtc")
     try:
         paths = {k: u1io.validate_camera_path(b.get(k), u1paths.CAMERA_DEFAULTS[k]) for k in ("snapshot_path", "webrtc_path")}
     except ValueError as e: raise HTTPException(400, str(e)) from e

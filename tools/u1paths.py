@@ -80,7 +80,7 @@ def camera_preferences():
     s = settings()
     values = {k: os.environ.get(CAMERA_ENV[k], s.get("camera_" + k, default)) or default
               for k, default in CAMERA_DEFAULTS.items()}
-    if values["preference"] not in ("auto", "extended", "stock"): values["preference"] = "auto"
+    if values["preference"] not in ("auto", "extended", "stock", "webrtc"): values["preference"] = "auto"
     return values
 
 def export_camera_preferences(values):
