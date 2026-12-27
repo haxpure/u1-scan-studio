@@ -327,7 +327,8 @@ class exposure_override:
 #     ~0.19 s (5 fps), the picture ~1.3 s behind (light switched on -> visible), one wake lasts ~6 min (362 s). A read can
 #     catch the file half-written (truncated JPEG / IncompleteRead): checked (SOI + EOI) and retried. No live
 #     stream, no exposure control (no brackets).
-CAMERA_MODE = os.environ.get("U1_CAMERA_MODE", "")   # "extended" | "stock"; "" = detected on first use
+CAMERA_PREFS = u1paths.camera_preferences()
+CAMERA_MODE = os.environ.get("U1_CAMERA_MODE", "")   # runtime detection; manual preference always wins
 STOCK_PATH = "/server/files/camera/monitor.jpg"
 WAKE_EVERY = 120.0   # re-send start_monitor this often while frames are wanted (one wake lasts ~6 min)
 _wake = [0.0]; _seen = [None, 0.0]   # last stock bytes digest, time it was first seen
@@ -336,15 +337,52 @@ SOI, EOI = bytes([0xFF, 0xD8]), bytes([0xFF, 0xD9])
 def jpeg_ok(b):
     return b is not None and len(b) > 2000 and b[:2] == SOI and b.rstrip(bytes([0]))[-2:] == EOI
 
-def _get(path, timeout=5):
-    try: return urllib.request.urlopen(HOST + path + ("&" if "?" in path else "?") + f"t={time.time():.3f}", timeout=timeout).read()
+def validate_camera_path(value, default):
+    """Accept an absolute HTTP(S) URL or a path on the printer, including query parameters."""
+    if value is None or value == "": return default
+    if not isinstance(value, str): raise ValueError("Camera path must be text")
+    value = value.strip() or default
+    if len(value) > 2048 or any(ord(c) < 33 or ord(c) == 127 for c in value) or "\\" in value:
+        raise ValueError("Invalid camera path (use an HTTP(S) URL or a /path without spaces)")
+    p = urllib.parse.urlsplit(value)
+    if p.fragment or p.username or p.password:
+        raise ValueError("Camera paths cannot contain fragments or embedded credentials")
+    if value.startswith("/") and not value.startswith("//") and not p.netloc: return value
+    if p.scheme in ("http", "https") and p.hostname:
+        try: _ = p.port
+        except ValueError: raise ValueError("Invalid camera port") from None
+        return p.geturl()
+    raise ValueError("Use a path starting with / or a full http:// or https:// URL")
+
+def camera_url(path, host=None):
+    if path.startswith(("http://", "https://")): return path
+    return (HOST if host is None else host) + path
+
+def snapshot_url(host=None): return camera_url(CAMERA_PREFS["snapshot_path"], host)
+def webrtc_url(): return camera_url(CAMERA_PREFS["webrtc_path"])
+
+def configure_camera(values):
+    """Called after saving preferences; children inherit the fixed preference and custom endpoints."""
+    global CAMERA_PREFS
+    CAMERA_PREFS = dict(values)
+    u1paths.export_camera_preferences(CAMERA_PREFS)
+    reset_camera()
+
+def reset_camera():
+    set_mode(CAMERA_PREFS["preference"] if CAMERA_PREFS["preference"] != "auto" else None)
+    _wake[0] = 0.0; _seen[:] = [None, 0.0]; _last[0] = 0.0; _fast_try[0] = 0.0
+    _via[:] = [None, ""]
+
+def _get(path, timeout=5, host=None):
+    try: return urllib.request.urlopen(camera_url(path, host) + ("&" if "?" in path else "?") + f"t={time.time():.3f}", timeout=timeout).read()
     except Exception: return None
 
-def stock_wake(force=False):
+def stock_wake(force=False, host=None):
     """ask the stock camera service to (keep) writing monitor.jpg; cheap, repeated every WAKE_EVERY s"""
-    if not force and time.time() - _wake[0] < WAKE_EVERY: return True
+    host = HOST if host is None else host
+    if host == HOST and not force and time.time() - _wake[0] < WAKE_EVERY: return True
     import websocket   # websocket-client
-    ws_url = HOST.replace("https://", "wss://").replace("http://", "ws://") + "/websocket"
+    ws_url = host.replace("https://", "wss://").replace("http://", "ws://") + "/websocket"
     try:
         ws = websocket.create_connection(ws_url, timeout=8)
         ws.send(json.dumps(dict(jsonrpc="2.0", id=7301, method="camera.start_monitor", params={"domain": "lan", "interval": 0})))
@@ -354,7 +392,7 @@ def stock_wake(force=False):
             if m.get("id") == 7301: ok = "result" in m and (m["result"] or {}).get("state", "success") == "success"; break
         ws.close()
     except Exception: return False
-    if ok: _wake[0] = time.time()
+    if ok and host == HOST: _wake[0] = time.time()
     return ok
 
 def control_ok(timeout=4):
@@ -375,32 +413,58 @@ def has_control():
     """exposure brackets are possible: the fast camera path AND a way to set the exposure (control_via). Not the same as
     camera_mode() == "extended": with Bespok3d's camera plugin on the stock firmware the exposure goes over SSH, and
     without an SSH login there are no brackets."""
-    return camera_mode() == "extended" and bool(control_via(refresh=True))
+    same_camera_host = urllib.parse.urlsplit(snapshot_url()).hostname == urllib.parse.urlsplit(HOST).hostname
+    return same_camera_host and camera_mode() == "extended" and bool(control_via(refresh=True))
 
-def fast_ok(timeout=5):
-    """the hardware-accelerated camera at /webcam (extended firmware, or Bespok3d's Camera HW Accel plugin on the stock
-    firmware) gives a whole 1920x1080 picture (the camera model is for that size)"""
-    b = _get("/webcam/snapshot.jpg", timeout)
-    if not jpeg_ok(b): return False
-    import cv2
-    im = cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8)
-    return im is not None and im.shape[:2] == (135, 240)
+def _read_fast_jpeg(timeout, host=None):
+    # Read a JPEG endpoint, never an infinite MJPEG stream. Preserve custom query parameters.
+    url = snapshot_url(host)
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        ctype = r.headers.get("Content-Type", "").lower()
+        if "multipart" in ctype or ctype.startswith("video/"):
+            raise RuntimeError("MJPEG stream URL: enter the JPEG snapshot URL instead")
+        b = r.read(16 * 1024 * 1024 + 1)
+    if len(b) > 16 * 1024 * 1024 or not jpeg_ok(b):
+        raise RuntimeError("camera returned no complete JPEG")
+    return b
 
-def detect_camera():
-    """the best camera path this printer offers now: 'extended' (fast: /webcam), 'stock' (Snapmaker's camera service) or
-    None. 2026-12-26 (PR #7, user: "it should pick the best option available, and fall back to stock if fast doesnt work
-    at some point, and go to fast when available"): fast no longer needs /webcam/control (Bespok3d has none; the exposure
-    control is found separately, has_control), and snapshot() switches between the two by itself."""
-    if fast_ok(): return "extended"
-    if stock_wake(force=True):
+def jpeg_dimensions(b, decode=False):
+    # Pillow reads the actual dimensions without allocating another full image on every scan frame.
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(b)) as im:
+        if im.format != "JPEG": raise RuntimeError("camera did not return a JPEG")
+        if decode: im.load()
+        return im.size
+
+def snapshot_probe(timeout=5, host=None):
+    """Report the actual image size and reason for failure, rather than silently switching modes."""
+    result = dict(ok=False, width=None, height=None, error="")
+    try:
+        w, h = jpeg_dimensions(_read_fast_jpeg(timeout, host), decode=True)
+        result.update(width=w, height=h, ok=(w, h) == (1920, 1080))
+        if not result["ok"]: result["error"] = f"Received {w} x {h}; set the camera to 1920 x 1080 for scanning"
+    except Exception as e: result["error"] = str(e)[:250]
+    return result
+
+def fast_ok(timeout=5, host=None):
+    return snapshot_probe(timeout, host)["ok"]
+
+def detect_camera(host=None):
+    """Automatic detection only. Manual mode is chosen separately and never silently falls back."""
+    if fast_ok(host=host): return "extended"
+    if stock_wake(force=True, host=host):
         t0 = time.time()
         while time.time() - t0 < 4:
-            if jpeg_ok(_get(STOCK_PATH)): return "stock"
+            if jpeg_ok(_get(STOCK_PATH, host=host)): return "stock"
             time.sleep(0.2)
     return None
 
 def camera_mode():
-    if not CAMERA_MODE: set_mode(detect_camera())
+    preferred = CAMERA_PREFS["preference"]
+    if preferred != "auto":
+        if CAMERA_MODE != preferred: set_mode(preferred)
+    elif not CAMERA_MODE: set_mode(detect_camera())
     return CAMERA_MODE
 
 FAST_RETRY = 60.0   # on the stock path: look at /webcam again this often (fast back -> use it)
@@ -436,7 +500,17 @@ def snapshot(timeout=10.0, new=False):
     """one complete, current camera JPEG (bytes) on either firmware. new=True (stock): a frame different from the last
     one returned (consecutive stock reads within ~0.2 s can be the same file: "two snapshots agree" checks need new)"""
     if AUTO_LIGHT: light_on()
-    mode = camera_mode(); t0 = time.time()
+    mode = camera_mode()
+    # Do not silently downgrade a manual selection. An unavailable or low-resolution
+    # fast endpoint must be fixed, not replaced with the stock monitor during scanning.
+    if CAMERA_PREFS["preference"] == "extended":
+        try: return _fast_snapshot(timeout)
+        except Exception as e: raise RuntimeError(f"Forced extended camera: {e} (check Setup > Printer > Camera connection)") from e
+    if CAMERA_PREFS["preference"] == "stock":
+        b = _stock_snapshot(timeout, new)
+        w, h = jpeg_dimensions(b)
+        if (w, h) != (1920, 1080): raise RuntimeError(f"Forced stock camera: received {w} x {h}; scanning requires 1920 x 1080")
+        return b
     # 2026-12-26: the best path that works now. Stock: every FAST_RETRY s a look whether /webcam answers (again). Fast
     # failing: wake the stock camera service (stock firmware 2.0.0 serves /webcam only while it is awake) and try once
     # more, then stock snapshots. Stock failing: fast once more before giving up.
@@ -460,9 +534,11 @@ def _fast_snapshot(timeout):
     # after a pause the first picture is an old one: 1.2 s after a move it still showed the bed moving in 6 of 8 tries,
     # the second one never did (2026-12-23)
     for _ in range(2 if time.time() - _last[0] > 0.3 else 1):
-        b = urllib.request.urlopen(HOST + "/webcam/snapshot.jpg", timeout=timeout).read()
+        b = _read_fast_jpeg(timeout)
     _last[0] = time.time()
-    if not jpeg_ok(b): raise RuntimeError("camera returned no picture")
+    if CAMERA_PREFS["preference"] == "extended" or CAMERA_PREFS["snapshot_path"] != u1paths.CAMERA_DEFAULTS["snapshot_path"]:
+        w, h = jpeg_dimensions(b)
+        if (w, h) != (1920, 1080): raise RuntimeError(f"Received {w} x {h}; scanning requires 1920 x 1080")
     return b
 
 def _stock_snapshot(timeout, new):

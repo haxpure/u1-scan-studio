@@ -119,6 +119,11 @@ $("#estop").onclick = async () => {
 // ------------------------------------------------------------------ camera: WebRTC straight from the printer (LAN)
 const gVideo = $("#gVideo"), gSnap = $("#gSnap"), gOverlay = $("#gOverlay"), gMsg = $("#gMsg");
 let pc = null, source = "webrtc", snapTimer = null, reconnect = null, CAMMODE = undefined;
+let snapGen = 0, snapObjectUrl = null;
+function clearSnap() {
+  if (snapObjectUrl) { URL.revokeObjectURL(snapObjectUrl); snapObjectUrl = null; }
+  gSnap.removeAttribute("src");
+}
 const camMsg = (t) => { gMsg.textContent = t || ""; gMsg.classList.toggle("hidden", !t); };
 // 2026-11-21: the printer can end the stream with the connection going "closed" (not failed/disconnected), which left a
 // black frozen video. Any end of the current connection reconnects, and a watchdog restarts it when no new frame
@@ -175,27 +180,48 @@ setInterval(() => post("/api/clientlog", { source, rtc: pc ? pc.connectionState 
   track: TRACK ? { used: TRACK.used, ms: TRACK.ms } : null }).catch(() => {}), 3000);
 function rtcStop() { clearTimeout(reconnect); rtcGen++; if (pc) { const old = pc; pc = null; try { old.close(); } catch {} } gVideo.srcObject = null; rtcFrames = -1; }
 function snapStart() {
-  rtcStop(); camMsg("");
-  const tick = () => { const im = new Image(); im.onload = () => { gSnap.src = im.src; }; im.src = "/api/snapshot?t=" + Date.now(); };
-  tick(); snapTimer = setInterval(tick, CAMMODE === "stock" ? 250 : H264 ? 1000 : 500);   // stock camera: new frames ~5/s; no live video here: 2/s
+  rtcStop(); camMsg("Waiting for camera picture…");
+  const gen = ++snapGen;
+  let pending = false;
+  const tick = async () => {
+    if (pending || gen !== snapGen) return;
+    pending = true;
+    try {
+      const r = await fetch("/api/snapshot?t=" + Date.now(), { cache: "no-store" });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+      const blob = await r.blob();
+      if (gen !== snapGen) return;
+      const url = URL.createObjectURL(blob), im = new Image();
+      try {
+        im.src = url; await im.decode();
+        if (gen !== snapGen) { URL.revokeObjectURL(url); return; }
+      } catch (e) { URL.revokeObjectURL(url); throw e; }
+      if (snapObjectUrl) URL.revokeObjectURL(snapObjectUrl);
+      snapObjectUrl = url; gSnap.src = url; camMsg("");
+    } catch (e) {
+      if (gen === snapGen) { clearSnap(); camMsg("Camera: " + e.message); }
+    } finally { pending = false; }
+  };
+  tick(); snapTimer = setInterval(tick, CAMMODE === "stock" ? 250 : H264 ? 1000 : 500);
 }
 function setSource(s) {
   if (s === "webrtc" && !H264) { s = "snap"; $("#source").value = "snap"; }   // this window cannot show the printer's video
-  source = s; clearInterval(snapTimer); clearTimeout(rtcWatch); rtcWatch = null;
+  source = s; clearInterval(snapTimer); ++snapGen; clearSnap(); clearTimeout(rtcWatch); rtcWatch = null;
   gVideo.classList.toggle("hidden", s !== "webrtc"); gSnap.classList.toggle("hidden", s !== "snap");
   s === "webrtc" ? rtcStart() : snapStart();
 }
 $("#source").onchange = (e) => { store.set("source", e.target.value); setSource(e.target.value); };
 $("#source").value = QS.get("source") || store.get("source", "webrtc"); setSource($("#source").value);
 // 2026-11-23: the stock firmware has no live video: snapshots (~5 per second); no camera at all: say where to fix it
-function applyCamMode() {
+function applyCamMode(restart = false) {
   const opt = $('#source option[value="webrtc"]'), stock = CAMMODE === "stock";
   opt.disabled = stock || !H264; opt.hidden = stock || !H264;
-  $('#source option[value="snap"]').textContent = stock ? "snapshots (stock firmware)" : H264 ? "snapshots (1 fps)" : "snapshots (2 per second)";
+  $('#source option[value="snap"]').textContent = stock ? "snapshots (stock firmware)" : H264 ? "JPEG snapshots (1 fps)" : "JPEG snapshots (2 per second)";
   if (stock && source !== "snap") { $("#source").value = "snap"; setSource("snap"); }
   else if (stock) setSource("snap");   // restart the timer at the stock rate
   else if (CAMMODE === "extended" && source === "snap" && store.get("source", "webrtc") === "webrtc" && H264) { $("#source").value = "webrtc"; setSource("webrtc"); }
   else if (!H264) { $("#source").value = "snap"; setSource("snap"); }   // the 2-per-second rate
+  else if (restart) setSource(source);   // custom endpoint may change without changing the mode
   if (CAMMODE === null && STATUS && STATUS.setup) camMsg("No printer set up: Setup, step 1");
 }
 
@@ -229,7 +255,9 @@ function setTrackRate(ms) { clearInterval(trackTimer); if (+ms > 0) trackTimer =
 $("#trackRate").value = String(store.get("track", 500)); setTrackRate($("#trackRate").value);
 $("#trackRate").onchange = (e) => { store.set("track", +e.target.value); setTrackRate(e.target.value); };
 setInterval(() => {
-  const dt = (performance.now() - t0Track) / 1000; $("#fps").textContent = `${(nTrack / dt).toFixed(1)} tracks/s` + (TRACK ? ` · ${TRACK.ms} ms` : "");
+  const dt = (performance.now() - t0Track) / 1000;
+  const w = source === "webrtc" ? gVideo.videoWidth : gSnap.naturalWidth, h = source === "webrtc" ? gVideo.videoHeight : gSnap.naturalHeight;
+  $("#fps").textContent = (w && h ? `${w} × ${h} · ` : "") + `${(nTrack / dt).toFixed(1)} tracks/s` + (TRACK ? ` · ${TRACK.ms} ms` : "");
   nTrack = 0; t0Track = performance.now();
 }, 2000);
 function showTrack() {
@@ -1284,7 +1312,7 @@ function renderPrinter() {
   for (const p of PRNFOUND || []) if (p.u1 && !seen.has(bareHost(p.host))) { rows.push(Object.assign({}, p, { host: bareHost(p.host) })); seen.add(bareHost(p.host)); }
   const multi = rows.length > 1; if (!multi) PRNMENU = false;
   const name = (p) => `${esc(p.machine || "Snapmaker U1")}${multi && p.serial_tail ? ` <span class="dim">…${esc(p.serial_tail)}</span>` : ""}`;
-  const sub = (p) => [esc(p.host), p.host === cur && CAMMODE === "stock" ? "stock" : fwTxt(p)].filter(Boolean).join(" · ");
+  const sub = (p) => [esc(p.host), p.host === cur && CAMMODE ? "camera: " + CAMMODE : fwTxt(p)].filter(Boolean).join(" · ");
   const state = (p) => {
     const inUse = p.host === cur, pending = inUse && !ok && (!STATUS || STATUS.pending || STATUS.setup);   // a fresh address: its first answer is a few seconds away
     return prnBusy && prnTrying === p.host || pending ? `<span class="dim">Connecting…</span>` : inUse ? (ok ? `<span class="ok">&#10003; Connected</span>` : `<span class="warn">&#9888; Not answering</span>`)
@@ -1313,6 +1341,7 @@ function renderPrinter() {
   const man = !$("#kManual").classList.contains("hidden"), c = $("#kConnect");
   c.disabled = prnBusy || !bareHost($("#kHost").value); c.textContent = prnBusy && prnTrying === bareHost($("#kHost").value) ? "Checking…" : "Connect";
   $("#kManBtn").classList.toggle("hidden", man);
+  renderCameraConnection();
   // search by itself the first time Setup shows this step
   if (!prnAuto && view === "setup" && !$("#kPrnPane").classList.contains("hidden")) { prnAuto = true; prnSearch(); }
 }
@@ -1353,6 +1382,54 @@ $("#kManBtn").onclick = () => { $("#kManual").classList.remove("hidden"); render
 $("#kHost").addEventListener("input", renderPrinter);
 $("#kHost").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#kConnect").click(); });
 $("#kConnect").onclick = () => prnConnect($("#kHost").value);
+
+// These settings control the actual capture source, unlike step 4 (camera calibration).
+let cameraDraft = false, cameraSaving = false;
+function renderCameraConnection() {
+  const pref = $("#kCameraPreference"), shot = $("#kSnapshotPath"), rtc = $("#kWebrtcPath"), result = $("#kCameraResult");
+  const p = PRN || {}, c = p.camera_preferences || { preference: "auto", snapshot_path: "/webcam/snapshot.jpg", webrtc_path: "/webcam/webrtc" };
+  if (!cameraDraft && !cameraSaving) { pref.value = c.preference; shot.value = c.snapshot_path; rtc.value = c.webrtc_path; }
+  $("#kCameraPaths").classList.toggle("hidden", pref.value === "stock");
+  const busy = cameraSaving || prnBusy || !p.configured || JOBS.some(j => j.running && j.printer) ||
+    ["printing", "paused"].includes(STATUS?.print_state);
+  [pref, shot, rtc, $("#kCameraSave")].forEach(el => { el.disabled = busy; });
+  const mode = p.camera || "not detected";
+  const size = p.camera_width && p.camera_height ? ` · ${p.camera_width} × ${p.camera_height}` : "";
+  $("#kCameraSummary").textContent = p.configured ? `· ${mode}${size}` : "";
+  result.className = "hint";
+  if (!p.configured) result.textContent = "Connect the printer first.";
+  else if (cameraSaving) result.textContent = "Saving…";
+  else if (cameraDraft) result.textContent = "Unsaved camera settings.";
+  else if (p.camera_busy || !p.camera_checked) result.textContent = "Testing camera connection…";
+  else if (p.camera_ready) {
+    result.classList.add("ok");
+    result.textContent = `${mode}${size} · ${p.local_rec ? "printer-side recording available" : "network snapshots"}${p.camera_control ? " · exposure control" : ""}`;
+  } else {
+    result.classList.add("warn");
+    result.textContent = `${mode}${size} · ${p.camera_error || "No camera image"}`;
+  }
+}
+for (const id of ["#kCameraPreference", "#kSnapshotPath", "#kWebrtcPath"]) {
+  $(id).addEventListener("input", () => { cameraDraft = true; renderCameraConnection(); });
+}
+$("#kCameraSave").onclick = async () => {
+  cameraSaving = true; renderCameraConnection();
+  try {
+    PRN = await post("/api/printer/camera", {
+      preference: $("#kCameraPreference").value,
+      snapshot_path: $("#kSnapshotPath").value,
+      webrtc_path: $("#kWebrtcPath").value
+    });
+    cameraDraft = false; PRNCHK = null; CAMMODE = PRN.camera;
+    if (PRN.camera_preferences.preference === "extended" && PRN.camera_preferences.snapshot_path !== "/webcam/snapshot.jpg") {
+      // Show the exact manually supplied JPEG path immediately. Live video remains available in Overlay > Source.
+      store.set("source", "snap"); $("#source").value = "snap"; setSource("snap");
+    }
+    applyCamMode(true);
+    toast("Camera settings saved; testing endpoint");
+  } catch (e) { toast("Camera settings: " + e.message, 7000); }
+  finally { cameraSaving = false; renderPrinter(); kitTick(); }
+};
 
 // ------------------------------------------------------------------ Turntable setup (2026-11-20): bundled print files,
 // loaded filament per head, black + white recommended, any head for either colour, other colours optional (warned)

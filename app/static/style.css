@@ -541,3 +541,11 @@ p.small { font-size: 12.5px; margin: 0; }
 .camlegend .lg-disc { background: #dc5aff; } .camlegend .lg-pk { background: #ffa94d; width: 7px; height: 7px; border-radius: 50%; } .camlegend .lg-th { background: #ffd250; }
 .campane { font-size: 13px; line-height: 1.5; color: var(--dim); margin: 10px 2px 0; flex: none; } .campane p { margin: 0; }
 #kCamCard h3 { margin-bottom: 4px; }
+
+/* Manual camera connection: independent of the later camera calibration step. */
+.camera-connection { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.camera-connection summary { cursor: pointer; color: var(--text); font-weight: 600; }
+.camera-connection summary span { font-weight: 400; margin-left: 4px; }
+.camera-connection > .form { margin-top: 10px; }
+.camera-connection input, .camera-connection select { width: 100%; min-width: 0; }
+.camera-connection #kCameraResult { overflow-wrap: anywhere; }

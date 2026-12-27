@@ -120,12 +120,22 @@ Both scan and build the same models.
 | Exposure brackets (shiny objects) | Yes | No |
 | Install on the printer | The community firmware | Nothing |
 
-The app detects the firmware by itself.
+The app detects the camera automatically by default. If it selects the wrong camera, open **Setup > Printer >
+Camera connection** and select **Extended (force fast camera)** or **Stock (force Snapmaker monitor)**.
+In Extended mode, enter the JPEG snapshot path (default `/webcam/snapshot.jpg`, e.g.
+`/webcam/?action=snapshot`) and, if needed, the WebRTC signalling path (default `/webcam/webrtc`).
+Paths relative to the printer and full HTTP(S) URLs are supported. Select **Save & test camera** to see
+the actual image resolution and any connection error. The choice is saved and shared with scan subprocesses.
+Forced modes never silently switch to the other camera; the 1920 × 1080 camera geometry is required for scans.
+If WebRTC is unavailable, the preview can use the configured JPEG endpoint. A non-default JPEG path uses
+network snapshots rather than the printer's fixed local recording socket. Use endpoints for the U1's own
+camera, with its normal field of view; changing the optics or field of view requires new calibration/backgrounds.
+Set the mode back to **Auto** to restore automatic detection and fallback.
 
 **Stock firmware with [Bespok3d](https://bespok3d.app/):** its *Camera HW Accel* plugin gives the stock firmware the same
 hardware-accelerated camera, and the app uses it by itself: live video, and with SSH on (root access on the printer) the faster
 sweeps and exposure brackets. Keep the plugin's resolution at 1080p. If the fast camera stops answering, the app switches to
-the stock snapshots and back again when it returns.
+the stock snapshots and back again when it returns (in Auto mode).
 
 ## Install
 
@@ -137,7 +147,7 @@ packages (a few minutes), then opens the app.
 
 **From git:**
 ```
-git clone https://github.com/dlvkz/u1-scan-studio
+git clone --branch dev-v1.3.0 https://github.com/haxpure/u1-scan-studio.git
 cd u1-scan-studio
 setup.bat            (or: setup.bat -Gpu no   to skip model building)
 ```

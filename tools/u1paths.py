@@ -7,10 +7,9 @@
            - env U1_DATA, if set
            - else ROOT itself when ROOT already holds a scans/ folder (a development checkout keeps working as before)
            - else %LOCALAPPDATA%\\U1 Scan Studio (Windows) / ~/.local/share/u1-scan-studio
-Settings (settings.json in DATA): printer_host ("http://<ip>"). (camera_mode is no longer read: since 2026-12-26 the
-camera path is always picked by itself, u1io.detect_camera / snapshot.)
-The environment wins over settings.json (U1_HOST, U1_CAMERA_MODE), so subprocesses started by the app get the
-same values the app uses."""
+Settings (settings.json in DATA): printer_host, camera_preference, camera_snapshot_path, camera_webrtc_path.
+The environment wins over settings.json, so subprocesses started by the app get the same camera preferences.
+U1_CAMERA_MODE is the detected runtime mode, not the user's persistent preference."""
 import os, json
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -74,8 +73,22 @@ def printer_host():
     if h and not h.startswith(("http://", "https://")): h = "http://" + h
     return h
 
+CAMERA_DEFAULTS = dict(preference="auto", snapshot_path="/webcam/snapshot.jpg", webrtc_path="/webcam/webrtc")
+CAMERA_ENV = dict(preference="U1_CAMERA_PREFERENCE", snapshot_path="U1_SNAPSHOT_PATH", webrtc_path="U1_WEBRTC_PATH")
+
+def camera_preferences():
+    s = settings()
+    values = {k: os.environ.get(CAMERA_ENV[k], s.get("camera_" + k, default)) or default
+              for k, default in CAMERA_DEFAULTS.items()}
+    if values["preference"] not in ("auto", "extended", "stock"): values["preference"] = "auto"
+    return values
+
+def export_camera_preferences(values):
+    for k, env in CAMERA_ENV.items(): os.environ[env] = values[k]
+
 def export_env():
     """put the current settings into os.environ, so tools started as subprocesses use the same printer and folders"""
     os.environ["U1_DATA"] = DATA; os.environ["U1_SETUP"] = SETUP; os.environ["U1_RESTORE_FILE"] = RESTORE_FILE
     h = printer_host()
     if h: os.environ["U1_HOST"] = h
+    export_camera_preferences(camera_preferences())

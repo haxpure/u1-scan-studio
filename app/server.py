@@ -65,7 +65,8 @@ def _poll():
                 try: STATUS["camera"] = cc.get(["exposure", "analogue_gain"]); tcam = time.time()
                 except Exception: pass
             STATUS.update(st); STATUS.pop("err", None); STATUS.pop("setup", None); STATUS.pop("pending", None)
-            if not CAMERA.get("mode") and time.time() - CAMERA.get("t", 0) > 20: threading.Thread(target=camera_detect, daemon=True).start()
+            if st["print_state"] not in ("printing", "paused") and not CAMERA["busy"] and not CAMERA.get("t"):
+                threading.Thread(target=camera_detect, daemon=True).start()
             elif st["print_state"] not in ("printing", "paused") and not CAMERA["busy"] and time.time() - CAMERA.get("rt", 0) > (60 if CAMERA.get("mode") == "stock" else 30):
                 CAMERA["rt"] = time.time(); threading.Thread(target=camera_recheck, daemon=True).start()
             if st["homed"] != "xyz": HOMED_TT[0] = 0.0
@@ -89,37 +90,75 @@ def _poll():
 # (u1io.fast_ok); the exposure control is found separately (CAMERA["control"], u1io.has_control: /webcam/control or
 # v4l2-ctl over SSH). camera_recheck (idle, every 30 s on fast, 60 s on stock) switches; so does u1io.snapshot in every
 # program that takes pictures, scans included.
-CAMERA = dict(mode=None, t=0.0, busy=False, local_rec=False, control=False, rt=0.0)
+# User override: a forced camera stays selected even if its test fails.
+CAMERA_LOCK = threading.RLock()
+CAMERA = dict(mode=None, t=0.0, busy=False, local_rec=False, control=False, rt=0.0, ready=None,
+              width=None, height=None, error="")
 def ssh_ok():
     try:
         c = u1io.ssh_connect(timeout=6)
         _, o, _ = c.exec_command("test -S /tmp/capture-mipi-mjpeg.sock && echo yes", timeout=6); ok = o.read().strip() == b"yes"
-        if ok: c.open_sftp().close()   # the recorder is copied over and its frames fetched by SFTP: not every SSH server has it
+        if ok: c.open_sftp().close()
         c.close(); return ok
     except Exception: return False
+
+def printer_camera_busy():
+    return (STATUS.get("print_state") in ("printing", "paused") or globals().get("MOTION", {}).get("running")
+            or any(j.running() and j.printer for j in globals().get("JOBS", {}).values()))
+
+def reset_camera_status():
+    pref = u1io.CAMERA_PREFS["preference"]
+    CAMERA.update(mode=None if pref == "auto" else pref, t=0.0, local_rec=False, control=False, rt=0.0,
+                  ready=None, width=None, height=None, error="")
+
 def camera_detect():
-    if CAMERA["busy"] or not u1io.HOST: return
-    CAMERA["busy"] = True
+    if not CAMERA_LOCK.acquire(blocking=False): return
     try:
-        m = u1io.detect_camera(); u1io.set_mode(m)
-        CAMERA.update(mode=m, t=time.time(), local_rec=bool(m == "extended" and ssh_ok()), control=bool(m and u1io.has_control()))
-    finally: CAMERA["busy"] = False
+        if CAMERA["busy"] or not u1io.HOST or printer_camera_busy(): return
+        CAMERA["busy"] = True
+        try:
+            pref = u1io.CAMERA_PREFS["preference"]
+            m = u1io.detect_camera() if pref == "auto" else pref
+            u1io.set_mode(m)
+            result = dict(ok=False, width=None, height=None, error="No camera responded")
+            if m == "extended":
+                # In auto mode detect_camera already validated this endpoint. Manual mode
+                # stays pinned even when the image test fails.
+                result = dict(ok=True, width=1920, height=1080, error="") if pref == "auto" else u1io.snapshot_probe()
+            elif m == "stock":
+                try:
+                    w, h = u1io.jpeg_dimensions(u1io._stock_snapshot(5, False))
+                    result = dict(ok=(w, h) == (1920, 1080), width=w, height=h,
+                                  error="" if (w, h) == (1920, 1080) else f"Received {w} x {h}; use 1920 x 1080 for scanning")
+                except Exception as e: result["error"] = str(e)[:250]
+            # A custom JPEG endpoint must actually be used during scans; the local socket
+            # would bypass it. Keep local recording for the standard fast camera only.
+            local = bool(result["ok"] and m == "extended" and
+                         u1io.CAMERA_PREFS["snapshot_path"] == u1paths.CAMERA_DEFAULTS["snapshot_path"] and ssh_ok())
+            control = bool(result["ok"] and m == "extended" and u1io.has_control())
+            CAMERA.update(mode=m, t=time.time(), local_rec=local, control=control, ready=result["ok"],
+                          width=result["width"], height=result["height"], error=result["error"])
+        except Exception as e:
+            CAMERA.update(t=time.time(), ready=False, local_rec=False, control=False, error=str(e)[:250])
+        finally: CAMERA["busy"] = False
+    finally: CAMERA_LOCK.release()
 
 def camera_recheck():
-    """the camera path still the best one? (the poll thread, idle only) fast: /webcam still answers (stock firmware 2.0.0
-    serves it only while its camera service is awake: woken once before giving up); stock: has fast come (back)?
-    A switch re-runs the whole detection (SSH recording, exposure control). Also picks up a switch u1io.snapshot made."""
-    if CAMERA["busy"] or not u1io.HOST or any(j.running() and j.printer for j in JOBS.values()): return
-    m = CAMERA.get("mode")
-    if u1io.CAMERA_MODE and u1io.CAMERA_MODE != m: return camera_detect()   # this app's own pictures switched
-    if m == "extended" and not u1io.fast_ok() and not (u1io.stock_wake(force=True) and u1io.fast_ok()): return camera_detect()
-    if m == "stock" and u1io.fast_ok(3): return camera_detect()
+    """Refresh capabilities without changing a manually selected mode."""
+    with CAMERA_LOCK:
+        if CAMERA["busy"] or not u1io.HOST or printer_camera_busy(): return
+        if u1io.CAMERA_PREFS["preference"] != "auto": return camera_detect()
+        m = CAMERA.get("mode")
+        if not m: return camera_detect()
+        if u1io.CAMERA_MODE and u1io.CAMERA_MODE != m: return camera_detect()
+        if m == "extended" and not u1io.fast_ok() and not (u1io.stock_wake(force=True) and u1io.fast_ok()): return camera_detect()
+        if m == "stock" and u1io.fast_ok(3): return camera_detect()
 
 PENDING_UNTIL = [time.time() + 15]   # set_host / the app's start: "connecting" until the first answer, at most 15 s
 u1io.AUTO_LIGHT = True   # every camera picture the app takes: the chamber light on first (u1io.light_on)
 def set_host(h):
-    u1io._light[0] = 0.0; u1io.HOST = h; os.environ["U1_HOST"] = h; u1io.CAMERA_MODE = ""; os.environ.pop("U1_CAMERA_MODE", None)
-    CAMERA.update(mode=None, t=0.0, local_rec=False, control=False); STATUS.clear(); STATUS.update(ok=False, err="connecting", pending=True, t=time.time())
+    u1io._light[0] = 0.0; u1io.HOST = h; os.environ["U1_HOST"] = h; u1io.reset_camera()
+    reset_camera_status(); STATUS.clear(); STATUS.update(ok=False, err="connecting", pending=True, t=time.time())
     PENDING_UNTIL[0] = time.time() + 15
 
 def _get_json(url, timeout=3):
@@ -307,7 +346,26 @@ def printer_get():
     """the configured printer and what the app found there"""
     h = u1io.HOST
     return dict(host=h, configured=bool(h), camera=CAMERA.get("mode"), camera_checked=CAMERA.get("t", 0) > 0, local_rec=CAMERA.get("local_rec"),
-                camera_control=CAMERA.get("control"), status_ok=bool(STATUS.get("ok")), data_dir=u1paths.DATA)
+                camera_control=CAMERA.get("control"), status_ok=bool(STATUS.get("ok")), data_dir=u1paths.DATA,
+                camera_preferences=dict(u1io.CAMERA_PREFS), camera_ready=CAMERA.get("ready"), camera_busy=CAMERA.get("busy"),
+                camera_width=CAMERA.get("width"), camera_height=CAMERA.get("height"), camera_error=CAMERA.get("error"))
+
+@app.post("/api/printer/camera")
+def printer_camera_set(b: dict = Body(default={})):
+    """Save and test a manual camera selection; never change settings during printer work."""
+    pref = b.get("preference", "auto")
+    if pref not in ("auto", "extended", "stock"): raise HTTPException(400, "Camera mode: auto, extended or stock")
+    try:
+        paths = {k: u1io.validate_camera_path(b.get(k), u1paths.CAMERA_DEFAULTS[k]) for k in ("snapshot_path", "webrtc_path")}
+    except ValueError as e: raise HTTPException(400, str(e)) from e
+    with CAMERA_LOCK:
+        if printer_camera_busy(): raise HTTPException(409, "Stop printer jobs before changing the camera")
+        if not u1io.HOST: raise HTTPException(400, "Connect the printer first")
+        values = dict(preference=pref, **paths)
+        u1paths.save_settings(**{"camera_" + k: v for k, v in values.items()})
+        u1io.configure_camera(values); reset_camera_status()
+    threading.Thread(target=camera_detect, daemon=True).start()
+    return printer_get()
 
 @app.post("/api/printer/check")
 def printer_check(b: dict = Body(default={})):
@@ -316,18 +374,19 @@ def printer_check(b: dict = Body(default={})):
     if not h: raise HTTPException(400, "enter the printer's address")
     out = probe_printer(h)
     if out.get("u1"):
-        old_h, old_m = u1io.HOST, u1io.CAMERA_MODE
-        try: u1io.HOST = h; u1io.CAMERA_MODE = ""; out["camera"] = u1io.detect_camera()
-        finally: u1io.HOST, u1io.CAMERA_MODE = old_h, old_m
+        pref = u1io.CAMERA_PREFS["preference"]
+        # Do not replace the live process's host just to check another address.
+        out["camera"] = u1io.detect_camera(host=h) if pref == "auto" else pref
     return out
 
 @app.post("/api/printer")
 def printer_set(b: dict = Body(default={})):
     """save the printer's address (after a check) and switch to it; not while a printer job runs"""
-    if any(j.running() and j.printer for j in JOBS.values()): raise HTTPException(409, "a scan is running")
     h = _norm_host(b.get("host"))
     if not h: raise HTTPException(400, "enter the printer's address")
-    u1paths.save_settings(printer_host=h); set_host(h)
+    with CAMERA_LOCK:
+        if printer_camera_busy(): raise HTTPException(409, "a printer job is running")
+        u1paths.save_settings(printer_host=h); set_host(h)
     threading.Thread(target=camera_detect, daemon=True).start()
     return dict(host=h)
 
@@ -370,9 +429,12 @@ def status():
 async def webrtc(req: Request):
     body = await req.body()
     if not u1io.HOST: raise HTTPException(503, "no printer set up")
+    if u1io.CAMERA_PREFS["preference"] == "stock": raise HTTPException(409, "Stock camera mode uses snapshots")
     u1io.light_on()   # live video: the chamber light on
-    r = urllib.request.urlopen(urllib.request.Request(u1io.HOST + "/webcam/webrtc", data=body, headers={"Content-Type": "application/json"}), timeout=10)
-    return Response(r.read(), media_type="application/json")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(u1io.webrtc_url(), data=body, headers={"Content-Type": "application/json"}), timeout=10) as r:
+            return Response(r.read(), media_type="application/json")
+    except Exception as e: raise HTTPException(502, f"WebRTC endpoint: {str(e)[:200]}") from e
 
 CLIENT = {}
 @app.post("/api/clientlog")
@@ -1594,10 +1656,13 @@ async def job_start(req: Request):
     return b
 
 def start_job(kind, cmd, root, printer, env, o):
-    JOB_N[0] += 1; jid = f"j{JOB_N[0]}"; j = Job(jid, kind, cmd, root, printer, env)
-    j.detail = o.get("detail") or (json.load(open(os.path.join(root, "plan.json"))).get("detail") if os.path.exists(os.path.join(root, "plan.json")) else None) or "standard"
-    j.iters = int(float(o.get("iters") or 0)) or {"quick": 2500, "standard": 5000, "fine": 6000}.get(j.detail, 6000)
-    JOBS[jid] = j
+    with CAMERA_LOCK:
+        if printer and u1io.CAMERA_PREFS["preference"] != "auto" and CAMERA.get("ready") is not True:
+            raise HTTPException(409, "Manual camera not ready: " + (CAMERA.get("error") or "wait for the camera test in Setup > Printer"))
+        JOB_N[0] += 1; jid = f"j{JOB_N[0]}"; j = Job(jid, kind, cmd, root, printer, env)
+        j.detail = o.get("detail") or (json.load(open(os.path.join(root, "plan.json"))).get("detail") if os.path.exists(os.path.join(root, "plan.json")) else None) or "standard"
+        j.iters = int(float(o.get("iters") or 0)) or {"quick": 2500, "standard": 5000, "fine": 6000}.get(j.detail, 6000)
+        JOBS[jid] = j
     if kind == "scan" and o.get("auto_process"):   # guided flow: scan -> (reference pass) -> process, see pipeline_tick
         po = o.get("process") or None   # Custom: the build settings (detail preset + overrides) for the process step
         PIPE[os.path.basename(root)] = dict(detail=(po or {}).get("detail") or j.detail, stage="scan", job=jid, t=time.time(), popts=po,

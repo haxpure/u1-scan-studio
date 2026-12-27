@@ -204,6 +204,29 @@
           <div id="kManual" class="prnrow hidden"><input id="kHost" placeholder="Address, e.g. 192.168.1.50" spellcheck="false" autocomplete="off"><button id="kConnect" class="primary">Connect</button></div>
           <div id="kPrnInfo" class="keval"></div>
           <div class="kfoot kmanfoot"><button id="kManBtn" class="small">Enter address manually</button></div>
+          <details id="kCameraConnection" class="camera-connection">
+            <summary>Camera connection <span id="kCameraSummary" class="dim small"></span></summary>
+            <div class="form">
+              <label>Camera mode
+                <select id="kCameraPreference">
+                  <option value="auto">Auto (detect and fall back)</option>
+                  <option value="extended">Extended (force fast camera)</option>
+                  <option value="stock">Stock (force Snapmaker monitor)</option>
+                </select>
+              </label>
+              <div id="kCameraPaths" class="form">
+                <label>JPEG snapshot path or URL
+                  <input id="kSnapshotPath" class="mono" placeholder="/webcam/snapshot.jpg" autocomplete="off" spellcheck="false">
+                </label>
+                <label>WebRTC signalling path or URL (optional)
+                  <input id="kWebrtcPath" class="mono" placeholder="/webcam/webrtc" autocomplete="off" spellcheck="false">
+                </label>
+                <p class="hint">Use the full-resolution JPEG endpoint, e.g. /webcam/?action=snapshot. Leave blank for the default. A full HTTP(S) URL also works. A custom snapshot path uses network snapshots for scans. For the original camera JPEGs in the preview, select JPEG snapshots under Scan → Overlay → Source.</p>
+              </div>
+              <p id="kCameraResult" class="hint" role="status" aria-live="polite"></p>
+              <button id="kCameraSave" class="primary">Save &amp; test camera</button>
+            </div>
+          </details>
         </div>
 
         <div class="card kcard" id="kFilCard">

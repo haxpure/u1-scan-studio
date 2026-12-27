@@ -399,7 +399,8 @@ def main():
         # 2026-12-26 (user: fall back to stock if fast stops working, go to fast when available): the printer-side recording
         # needs the fast camera; when it fails (or the camera is on the stock path now) the sweep is taken with snapshots,
         # which switch between fast and stock by themselves (u1io.snapshot)
-        local = "--local-rec" in sys.argv and not LOCAL_OFF[0] and u1io.camera_mode() == "extended"
+        local = ("--local-rec" in sys.argv and not LOCAL_OFF[0] and u1io.camera_mode() == "extended"
+                 and u1io.CAMERA_PREFS["snapshot_path"] == u1io.u1paths.CAMERA_DEFAULTS["snapshot_path"])
         r = sweep(local)
         if r.returncode != 0 and local:
             print(r.stdout[-1500:], r.stderr[-1500:]); print("  printer-side recording failed: this and the next sweeps with snapshots", flush=True)
